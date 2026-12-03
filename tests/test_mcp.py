@@ -17,6 +17,8 @@ def test_real_stdio_handshake_and_tools(tmp_path):
                 await session.initialize()
                 tools = await session.list_tools()
                 assert len(tools.tools) == 7
+                explain = next(tool for tool in tools.tools if tool.name == "explain_query")
+                assert explain.inputSchema["properties"]["analyze"]["default"] is False
                 result = await session.call_tool("list_connections", {})
                 assert not result.isError
                 assert result.structuredContent["connections"] == []

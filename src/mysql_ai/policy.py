@@ -7,8 +7,11 @@ from dataclasses import dataclass
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.mysql import MySQL
+from sqlglot.tokens import TokenType
 
 from mysql_ai.errors import ToolError
+from mysql_ai.sql_positions import PositionedMySQLParser, source_offset
 
 # An allowlist intentionally excludes table functions, user variables, hints and commands.
 ALLOWED_NODES = frozenset(
@@ -16,11 +19,17 @@ ALLOWED_NODES = frozenset(
     "Ordered Limit Offset Literal Null Boolean Paren Subquery Distinct And Or Not EQ NEQ GT "
     "GTE LT LTE Is In Exists Between Like ILike Add Sub Mul Div IntDiv Mod Neg Tuple Placeholder "
     "Case If Count Sum Avg Min Max Coalesce Abs Round Ceil Floor Upper Lower Length "
-    "Trim Substring Concat Cast DataType DataTypeParam Date DateAdd DateSub DateDiff "
+    "Trim RegexpLike Substring Concat Cast DataType DataTypeParam Date DateAdd DateSub DateDiff "
     "CurrentDate CurrentTimestamp Extract Interval Var Year Month Day TimeToStr "
     "StrToDate TimestampTrunc DateTrunc TsOrDsToDate Nullif".split()
 )
 SAFE_VARS = frozenset({"DAY", "WEEK", "MONTH", "QUARTER", "YEAR", "HOUR", "MINUTE", "SECOND"})
+BLOCKED_CLAUSES = {
+    exp.Select: ("operation_modifiers", "into", "hint", "locks"),
+    exp.Table: ("pivots", "hints", "version", "sample"),
+}
+OUT_OF_SCOPE = "SQL 超出支持的只读语法范围。"
+FORBIDDEN = re.compile(r"/\*|--|#|@|\x00|\\|__mysql_ai_param_", re.IGNORECASE | re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -30,8 +39,56 @@ class QueryPlan:
     fingerprint: str
 
 
-def reject(message: str = "SQL 超出第一版支持的只读语法范围。") -> None:
+class QueryGenerator(MySQL.Generator):
+    def regexplike_sql(self, expression):
+        if expression.args.get("flag") or expression.args.get("full_match"):
+            return self.function_fallback_sql(expression)
+        # Keep the two-operand predicate usable on servers without REGEXP_LIKE().
+        # Group both operands because function arguments can themselves be predicates.
+        return f"(({self.sql(expression.this)}) REGEXP ({self.sql(expression.expression)}))"
+
+
+def reject(message: str) -> None:
     raise ToolError("SQL_REJECTED", message)
+
+
+def reject_at(message: str, sql: str, node: str, offset: int) -> None:
+    line = sql.count("\n", 0, offset) + 1
+    column = offset - sql.rfind("\n", 0, offset)
+    raise ToolError(
+        "SQL_REJECTED",
+        f"{message} 节点 {node}，第 {line} 行，第 {column} 列。",
+        node=node,
+        position={"line": line, "column": column, "offset": offset},
+    )
+
+
+def node_violation(node, params, allowed_databases):
+    if type(node).__name__ not in ALLOWED_NODES:
+        return node, OUT_OF_SCOPE
+    if isinstance(node, exp.Exists) and not isinstance(node.this.unnest(), exp.Select):
+        return node.this.unnest(), "EXISTS 仅支持 SELECT 子查询。"
+    if isinstance(node, exp.Identifier) and (len(node.name) > 64 or "\x00" in node.name):
+        return node, OUT_OF_SCOPE
+    if isinstance(node, (exp.Table, exp.Column)):
+        if node.catalog:
+            return node.args["catalog"], OUT_OF_SCOPE
+        if node.db and node.db not in allowed_databases:
+            return node.args["db"], "SQL 引用了未允许的数据库。"
+    if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
+        return node.this if isinstance(node.this, exp.Expression) else node, OUT_OF_SCOPE
+    blocked_args = BLOCKED_CLAUSES.get(type(node), ())
+    for key in blocked_args:
+        if clause := node.args.get(key):
+            child = clause[0] if isinstance(clause, list) else clause
+            return child if isinstance(child, exp.Expression) else node, OUT_OF_SCOPE
+    if isinstance(node, exp.Var) and str(node.this).upper() not in SAFE_VARS:
+        return node, OUT_OF_SCOPE
+    if isinstance(node, exp.Placeholder) and (
+        not isinstance(node.this, str) or node.this not in params
+    ):
+        return node, "请使用 :name 占位符，并在 params 中提供同名参数。"
+    return None
 
 
 def prepare_query(sql: str, params: dict | None, allowed_databases: list[str]) -> QueryPlan:
@@ -39,10 +96,16 @@ def prepare_query(sql: str, params: dict | None, allowed_databases: list[str]) -
         reject("SQL 为空或超过 64 KiB。")
     # Conservative by design: also rejects these sequences inside quoted literals.
     # Bind such string values as parameters instead of weakening the lexer boundary.
-    if any(mark in sql for mark in ("/*", "--", "#", "@", "\x00", "\\")):
-        reject("请移除 SQL 注释、变量和反斜杠；字符串值通过 :name 参数传入。")
-    if "__mysql_ai_param_" in sql.lower():
-        reject()
+    if match := FORBIDDEN.search(sql):
+        kind = {
+            "/*": "Comment",
+            "--": "Comment",
+            "#": "Comment",
+            "@": "Variable",
+            "\x00": "NullByte",
+            "\\": "Backslash",
+        }.get(match[0], "ReservedMarker")
+        reject_at("SQL 含有受限标记，字符串值可通过参数传入。", sql, kind, match.start())
     params = {} if params is None else params
     if not isinstance(params, dict) or len(params) > 128:
         reject("params 必须是最多 128 个标量参数的对象。")
@@ -58,41 +121,39 @@ def prepare_query(sql: str, params: dict | None, allowed_databases: list[str]) -
         if type(value) is int and not -(2**63) <= value < 2**64:
             reject("大整数请使用字符串参数。")
     try:
-        trees = sqlglot.parse(sql, read="mysql", error_level=sqlglot.ErrorLevel.RAISE)
-        if len(trees) != 1 or not isinstance(trees[0], exp.Select):
-            reject("第一版仅支持单条 SELECT；CTE、UNION 和写入语句暂不开放。")
+        dialect = MySQL()
+        tokens = dialect.tokenize(sql)
+        trees = PositionedMySQLParser(dialect=dialect, error_level=sqlglot.ErrorLevel.RAISE).parse(
+            tokens, sql
+        )
         tree = trees[0]
+        if tree is None:
+            reject_at("仅支持单条 SELECT。", sql, "EmptyStatement", tokens[0].start)
+        if not isinstance(tree, (exp.Select, exp.SetOperation)):
+            reject_at("仅支持单条 SELECT。", sql, type(tree).__name__, tokens[0].start)
         nodes = list(tree.walk())
         if len(nodes) > 2000:
             reject("SQL 过于复杂。")
         used = set()
+        first = None
         for node in nodes:
-            if type(node).__name__ not in ALLOWED_NODES:
-                reject()
-            if isinstance(node, exp.Exists) and not isinstance(node.this.unnest(), exp.Select):
-                reject("EXISTS 仅支持 SELECT 子查询。")
-            if isinstance(node, exp.Identifier) and (len(node.name) > 64 or "\x00" in node.name):
-                reject()
-            if isinstance(node, exp.Table):
-                if node.catalog or not isinstance(node.this, exp.Identifier):
-                    reject()
-                if node.db and node.db not in allowed_databases:
-                    reject("SQL 引用了未允许的数据库。")
-                if any(node.args.get(key) for key in ("pivots", "hints", "version", "sample")):
-                    reject()
-            if isinstance(node, exp.Column):
-                if node.catalog or (node.db and node.db not in allowed_databases):
-                    reject("字段引用了未允许的数据库。")
-            if isinstance(node, exp.Var) and str(node.this).upper() not in SAFE_VARS:
-                reject()
-            if isinstance(node, exp.Placeholder):
-                if not isinstance(node.this, str) or node.this not in params:
-                    reject("请使用 :name 占位符，并在 params 中提供同名参数。")
+            if violation := node_violation(node, params, allowed_databases):
+                rejected, message = violation
+                offset = source_offset(rejected, tokens)
+                if first is None or offset < first[0]:
+                    first = (offset, type(rejected).__name__, message)
+            elif isinstance(node, exp.Placeholder):
                 used.add(node.this)
-            if isinstance(node, exp.Select) and any(
-                node.args.get(key) for key in ("into", "locks", "hint", "operation_modifiers")
-            ):
-                reject()
+        if first:
+            offset, kind, message = first
+            reject_at(message, sql, kind, offset)
+        if len(trees) != 1:
+            index = next(
+                i for i, token in enumerate(tokens) if token.token_type == TokenType.SEMICOLON
+            )
+            token = tokens[min(index + 1, len(tokens) - 1)]
+            kind = type(trees[1]).__name__ if trees[1] else "EmptyStatement"
+            reject_at("仅支持单条 SELECT。", sql, kind, token.start)
         if used != set(params):
             reject("params 中含有 SQL 未使用的参数。")
 
@@ -102,9 +163,8 @@ def prepare_query(sql: str, params: dict | None, allowed_databases: list[str]) -
                 return exp.Var(this=f"__mysql_ai_param_{node.this}__")
             return node
 
-        compiled = tree.transform(marker).sql(
-            dialect="mysql", unsupported_level=sqlglot.ErrorLevel.RAISE
-        )
+        generator = QueryGenerator(dialect=dialect, unsupported_level=sqlglot.ErrorLevel.RAISE)
+        compiled = generator.generate(tree.transform(marker))
         compiled = compiled.replace("%", "%%")
         for name in used:
             compiled = compiled.replace(f"__mysql_ai_param_{name}__", f"%({name})s")

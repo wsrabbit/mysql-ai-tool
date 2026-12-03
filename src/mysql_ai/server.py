@@ -67,10 +67,15 @@ def create_server(service: DatabaseService | None = None):
 
     @server.tool(annotations=annotation)
     async def explain_query(
-        connection: str, database: str, sql: str, params: dict[str, Any] | None = None
+        connection: str,
+        database: str,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        analyze: bool = False,
     ) -> dict[str, Any]:
-        """获取经过相同校验的 SELECT 普通执行计划；不执行 EXPLAIN ANALYZE。"""
-        return await service.dispatch("explain_query", connection, database, sql, params)
+        """sql 传入单条 SELECT。默认返回估算计划，analyze=true 时实际执行并返回测量计划。"""
+        operation = "explain_analyze" if analyze else "explain_query"
+        return await service.dispatch(operation, connection, database, sql, params)
 
     return server
 

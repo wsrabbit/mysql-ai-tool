@@ -73,6 +73,19 @@ def test_limits_and_explain(live_service):
     ]
 
 
+def test_attachment_query_and_analyze(live_service, attachment_query):
+    sql, params = attachment_query
+    result = call(live_service, "query", sql, params)
+    assert [row[2:] for row in result["rows"]] == [
+        [1, 1, 1, 1],
+        [1, 2, 2, 0],
+        [1, 3, 3, 0],
+        [2, None, None, 0],
+    ]
+    plan = call(live_service, "explain_analyze", sql, params)
+    assert "actual time=" in plan["rows"][0][0]
+
+
 @pytest.mark.parametrize(
     ("predicate", "expected"),
     [("EXISTS", [[1], [2]]), ("NOT EXISTS", [[3]])],

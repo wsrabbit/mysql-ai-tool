@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布
+
+- `explain_query` 增加可选参数 `analyze`，设为 `true` 时执行 EXPLAIN ANALYZE。
+- SELECT 支持参数化 REGEXP 谓词，可用于 CASE 表达式中的附件扩展名判断。
+- SQL_REJECTED 的语法拒绝信息包含节点名称、原始 SQL 的行列和字符偏移。
+
 ## 0.3.0
 
 - 支持 EXISTS / NOT EXISTS 查询，包括关联、嵌套子查询及执行计划；保持子查询内的数据库白名单、只读语法和参数校验。

@@ -11,6 +11,8 @@ from mysql_ai.errors import ToolError
 from mysql_ai.models import Settings
 from mysql_ai.policy import prepare_query
 
+QUERY_PREFIXES = {"query": "", "explain_query": "EXPLAIN ", "explain_analyze": "EXPLAIN ANALYZE "}
+
 
 class DatabaseService:
     def __init__(self, settings: Settings | None = None):
@@ -71,7 +73,7 @@ class DatabaseService:
             if type(row_limit) is not int or not 1 <= row_limit <= limits.max_rows:
                 raise ToolError("INVALID_LIMIT", f"max_rows 必须介于 1 和 {limits.max_rows} 之间。")
             plan = None
-            if operation in ("query", "explain_query"):
+            if operation in QUERY_PREFIXES:
                 if database is None:
                     raise ToolError("DATABASE_REQUIRED", "请明确指定数据库。")
                 plan = prepare_query(sql, params, profile.databases)
@@ -171,8 +173,8 @@ class DatabaseService:
         target = database or profile.databases[0]
         if operation == "test_connection":
             return db.probe(profile, target, limits)
-        if operation in ("query", "explain_query"):
-            sql = ("EXPLAIN " if operation == "explain_query" else "") + plan.sql
+        if operation in QUERY_PREFIXES:
+            sql = QUERY_PREFIXES[operation] + plan.sql
             result = db.execute(profile, target, limits, sql, plan.params, row_limit)
             result["timezone"] = "UTC (TIMESTAMP); DATETIME retains stored wall time"
             return result

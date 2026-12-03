@@ -10,7 +10,7 @@
 | list_tables | connection, database | 表/视图名、类型与注释 |
 | describe_table | connection, database, table | kind 区分字段、索引与外键的记录 |
 | query | connection, database, sql, params?, max_rows? | 有界结构化结果 |
-| explain_query | connection, database, sql, params? | 普通 SELECT 执行计划 |
+| explain_query | connection, database, sql, params?, analyze? | 默认返回估算计划，analyze=true 时执行 SELECT 并返回实测计划 |
 
 查询示例：
 
@@ -32,6 +32,14 @@ SQL 子集：单条 SELECT、常见 JOIN、子查询（含 EXISTS / NOT EXISTS �
 参数使用 `:name`，params 为 JSON 标量对象。解析后由受控生成器输出 MySQL SQL，并通过 PyMySQL
 绑定值；参数不能替代数据库、表或列名。同名参数可出现多次，缺失和多余参数均拒绝。
 
+附件扩展名可以用 `LOWER(a.name) REGEXP :supported` 匹配，例如传入
+`{"supported":"[.](pdf|doc|docx|xls|xlsx|png|jpg|jpeg|zip)$"}`。括号用于正则分组。
+
+调用 `explain_query` 时，`sql` 填写原始 SELECT，参数与 `query` 相同。
+省略 `analyze` 或传 `false` 会获取普通 EXPLAIN 计划。在支持 EXPLAIN ANALYZE 的 MySQL
+上，传 `true` 会实际执行该 SELECT，返回含实际耗时、行数和循环次数的计划。
+两种模式都先校验 SELECT，并使用相同的只读连接、超时和结果大小限制。
+
 例如查询存在已付款订单的客户（params 为 `{"status":"paid"}`）：
 
 ```sql
@@ -49,6 +57,10 @@ WHERE EXISTS (
 响应包含 ok、request_id、connection、database、elapsed_ms；查询响应还包含 columns、rows、
 returned_rows、truncated、warnings。按 columns 与 rows 的位置关联字段，重复列名不会覆盖。
 错误返回 ok=false 和 error.code/error.message，不返回原始驱动异常或敏感参数。
+SQL 策略拒绝语法时，保留 `SQL_REJECTED`，并在 `error.node` 和 `error.position`
+返回拒绝的节点及其原始 SQL 位置。行、列从 1 起算，`offset` 从 0 起算，均按字符计数。
+例如 `SELECT SUM(id) OVER () FROM orders` 返回 `Window`，位置为第 1 行、第 16 列
+（`offset=15`）。参数对象格式、未使用参数等没有对应 SQL 节点的错误只返回原因。
 
 DECIMAL 和超过安全整数范围的 BIGINT 使用字符串；NULL 保持 null。二进制字段以标明编码的 base64 返回。
 长字段截断时 fields_truncated=true。会话时区设为 UTC；TIMESTAMP 按 UTC 读取，DATETIME 保留原存储值。

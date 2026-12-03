@@ -38,6 +38,14 @@ FOREIGN KEY (customer_id) REFERENCES customers(id));
 INSERT INTO customers VALUES (1,'测试客户');
 INSERT INTO orders (id,customer_id,amount,status) VALUES
 (1,1,10.10,'paid'),(2,1,20.20,'paid'),(3,1,5.00,'pending');
+CREATE TABLE pm_project_info (id INT PRIMARY KEY, crm_code VARCHAR(10), init_time DATETIME);
+CREATE TABLE pm_project_outcome (id INT PRIMARY KEY, project_id INT, status INT, examine_state INT, is_ignore INT, node INT, material_id INT);
+CREATE TABLE pm_outcome_file (id INT PRIMARY KEY, outcome_id INT, file_id INT);
+CREATE TABLE pub_info_file (id INT PRIMARY KEY, oss_name VARCHAR(30), name VARCHAR(30));
+INSERT INTO pm_project_info VALUES (1,'A','2026-01-01');
+INSERT INTO pm_project_outcome VALUES (1,1,2,3,0,23,99),(2,1,2,3,NULL,32,64),(3,1,2,3,0,23,63);
+INSERT INTO pm_outcome_file VALUES (1,1,1),(2,1,2),(3,1,3);
+INSERT INTO pub_info_file VALUES (1,'stored','Report.PDF'),(2,'  ','blank.pdf'),(3,'stored','data.exe');
 "@
 [IO.File]::WriteAllText($initPath, $fixture, $utf8)
 $containerId = $null

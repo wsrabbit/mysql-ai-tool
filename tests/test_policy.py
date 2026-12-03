@@ -139,6 +139,66 @@ def test_parameters_are_driver_bound():
     assert "\\'" in rendered
 
 
+def test_attachment_query_binds_all_parameters(attachment_query):
+    sql, params = attachment_query
+    plan = prepare_query(sql, params, ["shop"])
+    assert plan.params == params
+    assert all(f"%({key})s" in plan.sql for key in params)
+    assert " REGEXP (%(supported)s)" in plan.sql
+    assert params["supported"] not in plan.sql
+
+
+def test_regexp_like_retains_explicit_match_flags():
+    plan = prepare_query(
+        "SELECT REGEXP_LIKE(name, :pattern, :flags) FROM files",
+        {"pattern": "pdf$", "flags": "i"},
+        ["shop"],
+    )
+    assert "REGEXP_LIKE(name, %(pattern)s, %(flags)s)" in plan.sql
+
+
+@pytest.mark.parametrize(
+    ("sql", "kind", "anchor"),
+    [
+        ("SELECT '中文',\r\n  CASE WHEN 1 THEN foo() END, bar()", "Anonymous", "foo"),
+        ("SELECT 1\nUNION SELECT 2", "Union", "UNION"),
+        ("SELECT 1 WHERE EXISTS(WITH x AS (SELECT 1) SELECT * FROM x)", "With", "WITH"),
+        ("SELECT SUM(id) OVER () FROM orders", "Window", "OVER"),
+        ("SELECT * FROM (SELECT * FROM t FOR UPDATE) s", "Lock", "FOR"),
+        ("SELECT ':missing',\n :missing", "Placeholder", ":missing"),
+        ("SELECT 1 FROM other.orders", "Identifier", "other"),
+        ("SELECT 1 FROM orders USE INDEX (idx)", "IndexTableHint", "USE"),
+        ("SELECT id & 3, CURRENT_USER", "BitwiseAnd", "&"),
+        ("SELECT '附件', foo() & 3", "Anonymous", "foo"),
+        ("SELECT 1;\n  DELETE FROM orders", "Delete", "DELETE"),
+        ("SELECT foo(); SELECT 1", "Anonymous", "foo"),
+        ("SELECT 1 # private text", "Comment", "#"),
+    ],
+)
+def test_first_rejected_node_in_source_order(sql, kind, anchor):
+    with pytest.raises(ToolError) as exc:
+        prepare_query(sql, {}, ["shop"])
+    error = exc.value.payload()["error"]
+    offset = sql.rindex(anchor)
+    assert error["code"] == "SQL_REJECTED"
+    assert error["node"] == kind
+    assert kind in error["message"]
+    assert error["position"] == {
+        "line": sql.count("\n", 0, offset) + 1,
+        "column": offset - sql.rfind("\n", 0, offset),
+        "offset": offset,
+    }
+
+
+def test_modifier_position_ignores_identically_named_parameter():
+    sql = "SELECT :SQL_CALC_FOUND_ROWS WHERE EXISTS (SELECT SQL_CALC_FOUND_ROWS 1 UNION SELECT 2)"
+    with pytest.raises(ToolError) as exc:
+        prepare_query(sql, {"SQL_CALC_FOUND_ROWS": 1}, ["shop"])
+    error = exc.value.payload()["error"]
+    assert error["node"] == "Var"
+    assert error["position"]["offset"] == sql.rindex("SQL_CALC_FOUND_ROWS")
+
+
 @pytest.mark.parametrize("params", [{"extra": 1}, {"x": []}, {"x": float("nan")}, {"x": 2**100}])
 def test_invalid_params(params):
     with pytest.raises(ToolError):
