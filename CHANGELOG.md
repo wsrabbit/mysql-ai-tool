@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## 0.4.0
 
 - `explain_query` 增加可选参数 `analyze`，设为 `true` 时执行 EXPLAIN ANALYZE。
 - SELECT 支持参数化 REGEXP 谓词，可用于 CASE 表达式中的附件扩展名判断。
